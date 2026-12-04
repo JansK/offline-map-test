@@ -1,10 +1,10 @@
 // Keeps the app itself, plus map fonts and icons, available with no connection.
 // Map tiles are stored separately by the page in IndexedDB.
-const CACHE = "offline-map-v1";
+const CACHE = "offline-map-v2";
 const SHELL = [
   "./", "./index.html", "./manifest.json", "./icon.svg",
   "./vendor/maplibre-gl.js", "./vendor/maplibre-gl.css",
-  "./vendor/pmtiles.js", "./vendor/basemaps.js"
+  "./app.js"
 ];
 
 self.addEventListener("install", e => {
@@ -21,11 +21,11 @@ self.addEventListener("activate", e => {
 
 self.addEventListener("fetch", e => {
   const req = e.request;
-  if (req.method !== "GET" || req.headers.has("range")) return; // map archive reads go straight to the network
+  if (req.method !== "GET") return;
   const url = new URL(req.url);
 
   // Fonts and icons: saved copy first.
-  if (url.hostname === "protomaps.github.io") {
+  if (url.hostname === "tiles.openfreemap.org" && /^\/(fonts|sprites)\//.test(url.pathname)) {
     e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(res => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
       return res;
