@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Offline Map Test</title>
+<meta name="theme-color" content="#14213d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<style>
+:root{--ink:#14213d;--bg:#fff;--muted:#5b6475;--accent:#e4572e;--ok:#2a9d8f;--line:#e3e6ec}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:#eef1f5}
+#map{position:fixed;inset:0}
+.panel{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-radius:16px 16px 0 0;box-shadow:0 -6px 24px rgba(0,0,0,.15);padding:14px 16px calc(14px + env(safe-area-inset-bottom));max-height:60vh;overflow:auto}
+@media(min-width:700px){.panel{left:16px;right:auto;bottom:16px;width:380px;border-radius:16px}}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+h1{font-size:17px;margin:0;flex:1}
+.pill{font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--ok);color:#fff}
+.pill.off{background:var(--accent)}
+button,select{font:inherit;font-size:15px;min-height:44px;border-radius:10px;border:1px solid var(--line);background:#f6f7f9;color:var(--ink);padding:0 14px}
+button.primary{background:var(--ink);color:#fff;border-color:var(--ink);font-weight:600}
+button:disabled{opacity:.5}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0 8px}
+.bar{height:8px;background:var(--line);border-radius:99px;overflow:hidden;margin:8px 0 4px}
+.bar>i{display:block;height:100%;width:0;background:var(--ok);transition:width .2s}
+.msg{font-size:13px;color:var(--muted);margin:4px 0}
+.stats{font-size:13px;margin:8px 0;padding:8px 10px;background:#f6f7f9;border-radius:10px}
+details{font-size:13px;color:var(--muted);margin-top:6px}
+details ol{padding-left:18px;margin:6px 0}
+label.tog{display:flex;align-items:center;gap:8px;font-size:14px;min-height:44px}
+label.tog input{width:20px;height:20px}
+.pin{background:var(--accent);color:#fff;font-size:12px;font-weight:600;padding:3px 8px;border-radius:8px;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.3)}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="panel">
+  <div class="row"><h1>Offline map test</h1><span id="net" class="pill">Online</span></div>
+  <div class="btns">
+    <button id="saveKyoto" class="primary">Save Kyoto</button>
+    <button id="saveView">Save this view</button>
+  </div>
+  <div class="row">
+    <label for="detail" class="msg" style="margin:0">Detail</label>
+    <select id="detail">
+      <option value="15">Street level (cities)</option>
+      <option value="13">Roads and towns (rural, road trips)</option>
+    </select>
+  </div>
+  <div class="bar"><i id="prog"></i></div>
+  <div id="msg" class="msg">Pan to a place, check the estimate, then save it.</div>
+  <div id="stats" class="stats">Nothing saved yet.</div>
+  <div class="row">
+    <label class="tog"><input type="checkbox" id="sim"> Pretend I'm offline</label>
+    <button id="clear">Clear saved</button>
+  </div>
+  <details>
+    <summary>How to test</summary>
+    <ol>
+      <li>Open this page in Safari and tap Share, then Add to Home Screen.</li>
+      <li>Open it from the home screen icon and tap <b>Save Kyoto</b>. For a rural area, pan there, pick "Roads and towns" and tap <b>Save this view</b>.</li>
+      <li>Turn on airplane mode, close the app fully, then reopen it from the icon.</li>
+      <li>Zoom and pan inside the saved area. Areas outside it stay blank.</li>
+    </ol>
+    Map data: Protomaps demo file (built from OpenStreetMap). A real app would host its own copy.
+  </details>
+</div>
+
+<script src="vendor/maplibre-gl.js"></script>
+<script src="vendor/pmtiles.js"></script>
+<script src="vendor/basemaps.js"></script>
+<script>
+{
+const SRC = "https://demo-bucket.protomaps.com/v4.pmtiles";
+const ASSETS = "https://protomaps.github.io/basemaps-assets";
+const KYOTO = [135.66, 34.95, 135.80, 35.05];
+const MAX_TILES = 6000;
+const PINS = [
+  ["Kyoto Station", 135.7588, 34.9858], ["Fushimi Inari", 135.7727, 34.9671],
+  ["Kiyomizu-dera", 135.7850, 34.9949], ["Gion", 135.7788, 35.0037],
+  ["Kinkaku-ji", 135.7292, 35.0394], ["Arashiyama", 135.6713, 35.0170]
+];
+const $ = id => document.getElementById(id);
+const archive = new pmtiles.PMTiles(SRC);
+let simOffline = false;
+
+// ---- IndexedDB: saved tiles ----
+const dbp = new Promise((res, rej) => {
+  const r = indexedDB.open("offline-map", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("tiles");
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+const tx = async (mode, fn) => {
+  const db = await dbp;
+  return new Promise((res, rej) => {
+    const t = db.transaction("tiles", mode), s = t.objectStore("tiles");
+    const out = fn(s);
+    t.oncomplete = () => res(out && "result" in out ? out.result : undefined);
+    t.onerror = () => rej(t.error);
+  });
+};
+const getTile = k => tx("readonly", s => s.get(k));
+const putTile = (k, v) => tx("readwrite", s => s.put(v, k));
+const hasKeys = () => tx("readonly", s => s.getAllKeys());
+
+const online = () => navigator.onLine && !simOffline;
+
+// ---- Tiles: saved copy first, network second ----
+maplibregl.addProtocol("saved", async (params, ac) => {
+  const [z, x, y] = params.url.replace("saved://", "").split("/").map(Number);
+  const hit = await getTile(`${z}/${x}/${y}`);
+  if (hit) return { data: hit };
+  if (!online()) return { data: new ArrayBuffer(0) };
+  try {
+    const r = await archive.getZxy(z, x, y, ac.signal);
+    return { data: r ? r.data : new ArrayBuffer(0) };
+  } catch (e) { return { data: new ArrayBuffer(0) }; }
+});
+
+const style = () => ({
+  version: 8,
+  glyphs: ASSETS + "/fonts/{fontstack}/{range}.pbf",
+  sprite: ASSETS + "/sprites/v4/light",
+  sources: { protomaps: {
+    type: "vector", tiles: ["saved://{z}/{x}/{y}"], maxzoom: 15,
+    attribution: '<a href="https://protomaps.com">Protomaps</a> © <a href="https://openstreetmap.org/copyright">OpenStreetMap</a>'
+  } },
+  layers: basemaps.layers("protomaps", basemaps.namedFlavor("light"), { lang: "en" })
+});
+
+const map = new maplibregl.Map({
+  container: "map", style: style(), center: [135.755, 35.0], zoom: 12.3,
+  attributionControl: { compact: true }
+});
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+for (const [name, lng, lat] of PINS) {
+  const el = document.createElement("div");
+  el.className = "pin"; el.textContent = name;
+  new maplibregl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map);
+}
+
+// ---- Tile math ----
+const lx = (lon, z) => Math.floor((lon + 180) / 360 * 2 ** z);
+const ly = (lat, z) => {
+  const r = lat * Math.PI / 180;
+  return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z);
+};
+function tileList([w, s, e, n], zmax) {
+  const out = [];
+  for (let z = 0; z <= zmax; z++) {
+    const lim = 2 ** z - 1, cl = v => Math.max(0, Math.min(lim, v));
+    for (let x = cl(lx(w, z)); x <= cl(lx(e, z)); x++)
+      for (let y = cl(ly(n, z)); y <= cl(ly(s, z)); y++) out.push([z, x, y]);
+  }
+  return out;
+}
+const viewBox = () => { const b = map.getBounds(); return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]; };
+const mb = b => (b / 1048576).toFixed(1) + " MB";
+
+function estimate() {
+  const n = tileList(viewBox(), +$("detail").value).length;
+  $("saveView").textContent = n > MAX_TILES ? "Zoom in to save" : `Save this view (${n} tiles)`;
+  $("saveView").disabled = n > MAX_TILES || busy;
+}
+
+// ---- Download a region ----
+let busy = false;
+async function saveRegion(box, zmax, label) {
+  if (!navigator.onLine) { $("msg").textContent = "You need a connection to save a map."; return; }
+  busy = true; $("saveKyoto").disabled = $("saveView").disabled = true;
+  try { await navigator.storage?.persist?.(); } catch (e) {}
+  const have = new Set(await hasKeys());
+  const todo = tileList(box, zmax).filter(([z, x, y]) => !have.has(`${z}/${x}/${y}`));
+  let done = 0, bytes = 0, failed = 0;
+  const step = () => {
+    $("prog").style.width = (todo.length ? done / todo.length * 100 : 100) + "%";
+    $("msg").textContent = `Saving ${label}: ${done} of ${todo.length} tiles, ${mb(bytes)}`;
+  };
+  step();
+  // Fonts and icons, so labels still draw offline (the service worker keeps them).
+  const fonts = ["Noto Sans Regular", "Noto Sans Medium", "Noto Sans Italic"];
+  const ranges = ["0-255", "256-511", "8192-8447"];
+  const extras = fonts.flatMap(f => ranges.map(r => `${ASSETS}/fonts/${encodeURIComponent(f)}/${r}.pbf`))
+    .concat(["light.json", "light.png", "light@2x.json", "light@2x.png"].map(f => `${ASSETS}/sprites/v4/${f}`));
+  await Promise.all(extras.map(u => fetch(u).catch(() => {})));
+  let i = 0;
+  const worker = async () => {
+    while (i < todo.length) {
+      const [z, x, y] = todo[i++];
+      try {
+        const r = await archive.getZxy(z, x, y);
+        if (r && r.data) { await putTile(`${z}/${x}/${y}`, r.data); bytes += r.data.byteLength; }
+      } catch (e) { failed++; }
+      done++; if (done % 5 === 0 || done === todo.length) step();
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  $("msg").textContent = failed
+    ? `Saved ${label}, but ${failed} tiles failed. Tap again to retry them.`
+    : `Saved ${label} (${mb(bytes)} new). Now try airplane mode.`;
+  busy = false; $("saveKyoto").disabled = false; estimate(); showStats();
+}
+
+async function showStats() {
+  let n = 0;
+  try { n = (await hasKeys()).length; } catch (e) {}
+  let used = "";
+  try { const est = await navigator.storage.estimate(); used = ` · ${mb(est.usage || 0)} used on this device`; } catch (e) {}
+  $("stats").textContent = n ? `${n} map tiles saved${used}` : "Nothing saved yet.";
+}
+
+function showNet() {
+  const on = online();
+  $("net").textContent = on ? "Online" : (simOffline ? "Offline (pretend)" : "Offline");
+  $("net").className = "pill" + (on ? "" : " off");
+}
+
+$("saveKyoto").onclick = () => { map.fitBounds([[KYOTO[0], KYOTO[1]], [KYOTO[2], KYOTO[3]]]); saveRegion(KYOTO, 15, "Kyoto"); };
+$("saveView").onclick = () => saveRegion(viewBox(), +$("detail").value, "this view");
+$("detail").onchange = estimate;
+$("sim").onchange = e => { simOffline = e.target.checked; showNet(); map.setStyle(style(), { diff: false }); };
+$("clear").onclick = async () => { await tx("readwrite", s => s.clear()); showStats(); estimate(); map.setStyle(style(), { diff: false }); $("msg").textContent = "Cleared."; };
+map.on("moveend", estimate);
+map.on("load", estimate);
+addEventListener("online", showNet); addEventListener("offline", showNet);
+showNet(); showStats();
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+</script>
+</body>
+</html>
